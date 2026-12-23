@@ -1,62 +1,54 @@
 ﻿#pragma once
 
-#include <vector>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
-#include <unordered_map>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
+
 #include <Eigen/Dense>
+#include <Eigen/Geometry>
+#include <vtkImageData.h>
 #include <vtkPolyData.h>
 #include <vtkSmartPointer.h>
-#include <vtkImageData.h>
-#include "nanoflann.hpp"
-#include <omp.h>
 
-#include <vtkImageResample.h>
-#include <vtkWindowedSincPolyDataFilter.h>
-#include <vtkSmoothPolyDataFilter.h>
-#include <vtkPolyDataNormals.h>
+#include "nanoflann.hpp"
 
 namespace sdf {
 
-    // Cache system to store and reuse distance computations
-    // This significantly speeds up repeated calculations
+    // Optional thread-safe cache for repeated distance evaluations on the same
+    // mesh. It is disabled by default because the first conversion does not
+    // benefit from it; enable it when converting the same mesh multiple times.
     class DistanceCache {
     public:
-        // Prevent memory explosion
+        // Prevent unbounded memory growth.
         static constexpr size_t MAX_CACHE_SIZE = 1000000;
 
-        // Key for the cache - represents a 3D grid point
         struct CacheKey {
-            int64_t x, y, z;  // Integer coordinates
+            int64_t x, y, z;
 
-            bool operator==(const CacheKey& other) const {
+            bool operator==(const CacheKey& other) const noexcept {
                 return x == other.x && y == other.y && z == other.z;
             }
         };
 
-        // Hash function for the cache key
-        // Uses bit shifts to create a unique hash from 3D coordinates
         struct CacheKeyHash {
-            size_t operator()(const CacheKey& key) const {
-                return std::hash<int64_t>()(key.x) ^
-                    (std::hash<int64_t>()(key.y) << 1) ^
-                    (std::hash<int64_t>()(key.z) << 2);
-            }
+            size_t operator()(const CacheKey& key) const noexcept;
         };
 
-    private:
-        // Thread-safe cache storage
-        std::unordered_map<CacheKey, double, CacheKeyHash> cache;
-        std::mutex cacheMutex;
-
-    public:
         bool tryGet(const CacheKey& key, double& value);
         void insert(const CacheKey& key, double value);
         void clear();
+
+    private:
+        std::unordered_map<CacheKey, double, CacheKeyHash> cache;
+        std::mutex cacheMutex;
     };
 
-    // Adapter class to make point clouds work with nanoflann KD-tree
-    // Stores both position and normal for each point
+    // Adapter class to make point clouds work with nanoflann KD-tree.
+    // Stores both position and a unit normal for each point.
     class PointCloudAdapter {
     public:
         struct Point {
@@ -69,7 +61,7 @@ namespace sdf {
 
         std::vector<Point> points;
 
-        // Required interface for nanoflann KD-tree
+        // Required interface for nanoflann KD-tree.
         inline size_t kdtree_get_point_count() const { return points.size(); }
         inline double kdtree_get_pt(const size_t idx, const size_t dim) const {
             return points[idx].position[dim];
@@ -83,40 +75,41 @@ namespace sdf {
         }
     };
 
-    // Main class for converting between meshes and SDFs
+    // Main class for converting between triangle meshes and SDFs.
     class SDFConverter {
     public:
-        // Define KD-tree type for fast nearest neighbor searches
         using KDTreeType = nanoflann::KDTreeSingleIndexAdaptor<
             nanoflann::L2_Simple_Adaptor<double, PointCloudAdapter>,
             PointCloudAdapter,
-            3 > ;
+            3>;
 
-        // Configuration parameters for the conversion process
+        // Configuration parameters for the conversion process.
         struct Parameters {
-            double minVoxelSize = 0.01;                 // Smallest allowable voxel
-            double maxVoxelSize = 1.0;                  // Largest allowable voxel
-            double adaptivityFactor = 0.1;              // Controls grid refinement
-            int numThreads = omp_get_max_threads();     // Parallel processing
-            bool useCache = true;                       // Enable distance caching
-            double isoValue = 0.0;                      // SDF surface threshold
-            double surfaceOffset = 0.0;                 // Offset from surface [NOT SUPPORTED, MAY CRASH]
-            int upsampleFactor = 2;                     // Grid refinement factor
-            int smoothingIterations = 15;               // Mesh smoothing passes
-            double featureAngle = 60.0;                 // Sharp feature threshold
-            double passBand = 0.1;                      // Smoothing intensity
-            bool preserveVolume = true;                 // Maintain mesh volume
-            bool isSurfaceMesh = true;                  // Surface vs volumetric
-            int maxDepth = 8;                           // Max octree depth
-            double surfaceBand = 2.0;                   // Surface influence range
+            double minVoxelSize = 0.051;      // Target grid spacing / minimum octree leaf size
+            double maxVoxelSize = 4.50;       // Maximum spacing allowed when coarsening for maxGridCells
+            double adaptivityFactor = 0.8;    // Controls octree refinement in the transition band
+            int numThreads = 10;              // Parallel processing threads
+            bool useCache = false;            // Enable distance caching across repeated conversions
+            double isoValue = 0.0;            // SDF surface threshold
+            double surfaceOffset = 0.0;       // Positive values expand the zero level set outward
+            int upsampleFactor = 1;           // Image upsampling factor before meshing
+            int smoothingIterations = 15;     // Mesh smoothing passes (0 disables smoothing)
+            double featureAngle = 60.0;       // Sharp feature threshold in degrees
+            double passBand = 0.1;            // Windowed-sinc smoothing pass band (0, 1]
+            bool preserveVolume = true;       // Rescale smoothed closed meshes to preserve volume
+            bool isSurfaceMesh = true;        // Keep only geometry near the original surface
+            int maxDepth = 18;                // Maximum adaptive-octree depth
+            double surfaceBand = 2.0;         // Width of the near-surface refinement band
+            size_t maxGridCells = 64000000;   // Caps output image size and memory use
         };
 
-        // Stores surface point cloud information
+        // Stores surface point cloud information.
         struct SurfaceInfo {
             Eigen::AlignedBox3d bounds;
         };
 
-        // Node for adaptive spatial subdivision
+        // Node for adaptive spatial subdivision. Near-surface leaves are
+        // evaluated per grid point; far leaves use a stored nearest point.
         struct OctreeNode {
             Eigen::Vector3d center;
             double size;
@@ -124,17 +117,27 @@ namespace sdf {
             std::array<std::shared_ptr<OctreeNode>, 8> children;
             bool isLeaf;
             bool initialized;
+            bool useNearestPoint;
+            size_t nearestPointIndex;
 
             OctreeNode(const Eigen::Vector3d& c, double s)
-                : center(c), size(s), distance(0), isLeaf(true), initialized(false) {}
+                : center(c),
+                  size(s),
+                  distance(0.0),
+                  children{},
+                  isLeaf(true),
+                  initialized(false),
+                  useNearestPoint(false),
+                  nearestPointIndex(0) {}
         };
 
-        // Stores original mesh boundary information
+        // Stores the original mesh surface for the optional final cleanup.
         struct BoundaryData {
             std::vector<Eigen::Vector3d> originalPoints;
+            vtkSmartPointer<vtkPolyData> referenceMesh;
+            double keepDistance = 0.0;
         };
 
-        // Constructor and main conversion methods
         SDFConverter(const Parameters& params = Parameters());
 
         vtkSmartPointer<vtkImageData> polyDataToSDF(
@@ -146,36 +149,26 @@ namespace sdf {
         );
 
     private:
-        // Internal parameters for octree construction
-        struct OctreeParams {
-            double minSize;
-            double surfaceBand;
-            int maxDepth;
-        };
-
-        // Thread-local storage to avoid allocation overhead
-        static thread_local std::vector<size_t> tls_ret_index;
-        static thread_local std::vector<double> tls_out_dist_sqr;
-
         Parameters params;
         DistanceCache cache;
         BoundaryData boundaryData;
+        uint64_t cacheMeshSignature = 0;
 
-        // Helper methods for processing
         vtkSmartPointer<vtkImageData> upsampleSDF(
             vtkSmartPointer<vtkImageData> inputSDF
-        );
+        ) const;
 
         vtkSmartPointer<vtkPolyData> refineMesh(
             vtkSmartPointer<vtkPolyData> inputMesh
-        );
+        ) const;
 
         void preprocessMesh(vtkSmartPointer<vtkPolyData> polyData);
 
-        void computeOptimalGridSize(
+        double computeOptimalGridSize(
             const double bounds[6],
-            int dimensions[3]
-        );
+            int dimensions[3],
+            double origin[3]
+        ) const;
 
         double computeSignedDistance(
             const Eigen::Vector3d& point,
@@ -184,24 +177,24 @@ namespace sdf {
         );
 
         vtkSmartPointer<vtkImageData> createAdaptiveGrid(
-            const double bounds[6],
+            const double origin[3],
+            double spacing,
             const int dimensions[3]
-        );
+        ) const;
 
         void extractBoundaryData(vtkSmartPointer<vtkPolyData> mesh);
 
         vtkSmartPointer<vtkPolyData> cleanBoundariesWithStoredData(
             vtkSmartPointer<vtkPolyData> mesh
-        );
+        ) const;
 
-        SurfaceInfo detectSurface(const PointCloudAdapter& cloud);
+        SurfaceInfo detectSurface(const PointCloudAdapter& cloud) const;
 
-        std::shared_ptr<SDFConverter::OctreeNode> buildAdaptiveOctree(
+        std::shared_ptr<OctreeNode> buildAdaptiveOctree(
             const Eigen::Vector3d& center,
             double size,
             const PointCloudAdapter& cloud,
             const KDTreeType& kdtree,
-            const SurfaceInfo& surfaceInfo,
             double minSize,
             int currentDepth
         );
@@ -209,7 +202,8 @@ namespace sdf {
         void octreeToImageData(
             std::shared_ptr<OctreeNode> root,
             vtkSmartPointer<vtkImageData> sdfImage,
-            const double bounds[6]
+            const PointCloudAdapter& cloud,
+            const KDTreeType& kdtree
         );
     };
 } // namespace sdf
